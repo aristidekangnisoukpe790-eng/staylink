@@ -34,6 +34,8 @@ const {
   PAYDUNYA_MODE = NODE_ENV === 'production' ? 'live' : 'test',   // 'live' | 'test' (sandbox)
   PAYMENT_MOCK = NODE_ENV === 'production' ? 'false' : 'true',   // page de paiement factice (démo)
   NOTIFY_WEBHOOK_URL,                   // relais SMS / e-mail / FCM (optionnel)
+  EMAIL_USER, EMAIL_PASSWORD,           // e-mails via Gmail (mot de passe d'application) : confirmations de réservation, etc.
+  EMAIL_FROM_NAME = 'StayLink',
   ANTHROPIC_API_KEY, ANTHROPIC_MODEL = 'claude-haiku-5-5',
   PLATFORM_ADMIN_EMAIL, PLATFORM_ADMIN_PASSWORD,
   CORS_ORIGINS,
@@ -132,6 +134,15 @@ async function uploadPhoto(hotelId, base64) {
 }
 
 // Notifications : brancher ici FCM / fournisseur SMS / SMTP
+let _mailer;
+async function getMailer() {
+  if (_mailer !== undefined) return _mailer;
+  try {
+    const nm = await import('nodemailer');
+    _mailer = nm.default.createTransport({ service: 'gmail', auth: { user: EMAIL_USER, pass: String(EMAIL_PASSWORD).replace(/\s+/g, '') } });
+  } catch (e) { log('nodemailer indisponible, e-mails désactivés :', e.message); _mailer = null; }
+  return _mailer;
+}
 async function notify(to, subject, text) {
   await enqueue('notify', { to, subject, text });   // livré par le worker, avec reprises automatiques
 }
@@ -1340,6 +1351,10 @@ const handlers = {
   async 'check-payment'({ id }) { await reconcilePayment(id); },
   async notify({ to, subject, text }) {
     log(`[notify] ${to?.email || to?.phone || to?.user_id || '?'} | ${subject}: ${text}`);
+    if (EMAIL_USER && EMAIL_PASSWORD && to?.email) {
+      const mailer = await getMailer();
+      if (mailer) await mailer.sendMail({ from: `"${EMAIL_FROM_NAME}" <${EMAIL_USER}>`, to: to.email, subject, text });
+    }
     if (NOTIFY_WEBHOOK_URL) {   // relais vers votre fournisseur SMS / e-mail / FCM ; une erreur déclenche une nouvelle tentative
       const r = await fetch(NOTIFY_WEBHOOK_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ to, subject, text }), signal: AbortSignal.timeout(15_000) });
       if (!r.ok) throw new Error(`notify webhook ${r.status}`);
