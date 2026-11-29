@@ -51,6 +51,52 @@ const sb = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
 const ENC_KEY = crypto.createHash('sha256').update(process.env.ENCRYPTION_KEY || JWT_SECRET).digest();
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 
+// ---------------------------------------------------------------- utilitaires
+class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
+const bad = (status, message) => new HttpError(status, message);
+const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+// Déballe une requête Supabase ; .single() sans résultat => 404.
+async function q(builder) {
+  const { data, error } = await builder;
+  if (error) {
+    if (error.code === 'PGRST116') throw bad(404, 'Introuvable');
+    log('supabase', error.code, error.message);
+    if (error.code === '23505') throw bad(409, 'Déjà existant');
+    if (error.code === 'P0001') throw bad(409, error.message);
+    throw bad(500, 'Erreur base de données');
+  }
+  return data;
+}
+const one = (r) => (Array.isArray(r) ? r[0] : r);
+const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+const b64 = (s) => Buffer.from(String(s).replace(/^data:[^;]+;base64,/, ''), 'base64');
+// AES-256-GCM : iv(12) | tag(16) | données
+function encrypt(buf) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
+  const enc = Buffer.concat([c.update(buf), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), enc]);
+}
+function decrypt(buf) {
+  const d = crypto.createDecipheriv('aes-256-gcm', ENC_KEY, buf.subarray(0, 12));
+  d.setAuthTag(buf.subarray(12, 28));
+  return Buffer.concat([d.update(buf.subarray(28)), d.final()]);
+}
+const today = () => new Date().toISOString().slice(0, 10);
+const addDays = (d, n) => { const x = new Date(`${d}T00:00:00Z`); x.setUTCDate(x.getUTCDate() + n); return x.toISOString().slice(0, 10); };
+const diffDays = (a, b) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 864e5);
+const dateS = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Date invalide (AAAA-MM-JJ)');
+function v(schema, data) {
+  const r = schema.safeParse(data ?? {});
+  if (!r.success) throw bad(400, r.error.issues.map((i) => `${i.path.join('.') || 'donnée'} : ${i.message}`).join(' ; '));
+  return r.data;
+}
+async function audit(userId, action, entity, entityId, meta = {}) {
+  try {
+    await sb.from('audit_logs').insert({ hotel_id: meta.hotel_id || null, user_id: userId || null, action, entity, entity_id: entityId ? String(entityId) : null, meta });
+  } catch (e) { log('audit', e.message); }
+}
+
 // ---------------------------------------------------------------- Redis externe (Upstash) : cache + tâches planifiées
 // Même principe que l'appli Patisserie : REDIS_URL=rediss://default:TOKEN@xxx.upstash.io:6379.
 // RÈGLE : Supabase reste la source de vérité. Redis ne garde que des copies (cache) et des tâches
