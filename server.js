@@ -36,7 +36,6 @@ const {
   NOTIFY_WEBHOOK_URL,                   // relais SMS / e-mail / FCM (optionnel)
   EMAIL_USER, EMAIL_PASSWORD,           // e-mails via Gmail (mot de passe d'application) : confirmations de réservation, etc.
   EMAIL_FROM_NAME = 'StayLink',
-  ANTHROPIC_API_KEY, ANTHROPIC_MODEL = 'claude-haiku-5-5',
   PLATFORM_ADMIN_EMAIL, PLATFORM_ADMIN_PASSWORD,
   CORS_ORIGINS,
 } = process.env;
@@ -50,6 +49,135 @@ const sb = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
 });
 const ENC_KEY = crypto.createHash('sha256').update(process.env.ENCRYPTION_KEY || JWT_SECRET).digest();
 const log = (...a) => console.log(new Date().toISOString(), ...a);
+
+// ── Groq multi-clés (rotation comme DIFA, remplace Claude) ─────────────────
+function loadGroqKeys() {
+  const keys = [];
+  if (process.env.GROQ_API_KEYS) {
+    process.env.GROQ_API_KEYS.split(/[,;\s]+/).map((k) => k.trim()).filter(Boolean).forEach((k) => keys.push(k));
+  }
+  for (const name of ['GROQ_API_KEY', 'GROQ_API_KEY_1', 'GROQ_API_KEY_2', 'GROQ_API_KEY_3', 'GROQ_API_KEY_4', 'GROQ_API_KEY_5', 'GROQ_API_KEY_6', 'GROQ_API_KEY_7', 'GROQ_API_KEY_8', 'GROQ_API_KEY_9', 'GROQ_API_KEY_10']) {
+    const v = process.env[name];
+    if (v && v.trim() && !keys.includes(v.trim())) keys.push(v.trim());
+  }
+  return keys;
+}
+const GROQ_API_KEYS = loadGroqKeys();
+const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+let groqKeyIndex = 0;
+if (GROQ_API_KEYS.length) console.log(new Date().toISOString(), `[Groq] ${GROQ_API_KEYS.length} clé(s) chargée(s), modèle ${GROQ_MODEL}`);
+
+// OTP / Google env
+const VONAGE_API_KEY = process.env.VONAGE_API_KEY || '';
+const VONAGE_API_SECRET = process.env.VONAGE_API_SECRET || '';
+const VONAGE_FROM = process.env.VONAGE_FROM || 'StayLink';
+const OTP_DEBUG = process.env.OTP_DEBUG === 'true';
+const GOOGLE_CLIENT_IDS = [process.env.GOOGLE_CLIENT_ID, ...(process.env.GOOGLE_CLIENT_IDS || '').split(/[,;\s]+/)]
+  .map((s) => (s || '').trim()).filter(Boolean);
+
+const memoryOtpStore = new Map();
+const otpAttempts = new Map();
+const OTP_TTL_SECONDS = 300;
+const OTP_MAX_ATTEMPTS = 5;
+function normalizePhone(phone) { return String(phone || '').replace(/\s+/g, '').replace(/^\+/, ''); }
+function generateOtpCode() { return String(Math.floor(100000 + Math.random() * 900000)); }
+function otpAttemptsExceeded(key) {
+  const e = otpAttempts.get(key);
+  if (!e) return false;
+  if (Date.now() > e.resetAt) { otpAttempts.delete(key); return false; }
+  return e.count >= OTP_MAX_ATTEMPTS;
+}
+function otpRegisterFailure(key) {
+  const e = otpAttempts.get(key);
+  if (!e || Date.now() > e.resetAt) otpAttempts.set(key, { count: 1, resetAt: Date.now() + OTP_TTL_SECONDS * 1000 });
+  else e.count += 1;
+}
+async function storeOtp(phone, code) {
+  const key = normalizePhone(phone);
+  otpAttempts.delete(key);
+  memoryOtpStore.set(key, { code, expiresAt: Date.now() + OTP_TTL_SECONDS * 1000 });
+}
+async function verifyAndConsumeOtp(phone, code) {
+  const key = normalizePhone(phone);
+  if (otpAttemptsExceeded(key)) {
+    memoryOtpStore.delete(key);
+    return false;
+  }
+  const entry = memoryOtpStore.get(key);
+  if (!entry || entry.expiresAt < Date.now() || entry.code !== String(code).trim()) {
+    otpRegisterFailure(key);
+    return false;
+  }
+  memoryOtpStore.delete(key);
+  otpAttempts.delete(key);
+  return true;
+}
+async function sendOtpSms(phone, code) {
+  const text = `StayLink : votre code est ${code}. Valide 5 minutes.`;
+  if (!VONAGE_API_KEY || !VONAGE_API_SECRET) {
+    console.warn('[OTP] Vonage non configuré — SMS non envoyé');
+    return false;
+  }
+  try {
+    const to = normalizePhone(phone).replace(/[^\d]/g, '');
+    const auth = Buffer.from(`${VONAGE_API_KEY}:${VONAGE_API_SECRET}`).toString('base64');
+    const resp = await fetch('https://rest.nexmo.com/sms/json', {
+      method: 'POST',
+      headers: { Authorization: `Basic ${auth}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: VONAGE_FROM, to, text, type: 'text' }),
+    });
+    const data = await resp.json();
+    const m = data?.messages?.[0];
+    if (m && String(m.status) === '0') {
+      console.log(`[OTP] SMS envoyé à ${phone}`);
+      return true;
+    }
+    console.error('[OTP] Vonage', m?.['error-text'] || data);
+    return false;
+  } catch (e) {
+    console.error('[OTP] envoi', e.message);
+    return false;
+  }
+}
+
+async function callGroqWithRotation(messages) {
+  if (!GROQ_API_KEYS.length) {
+    const err = new Error('NO_GROQ_KEYS');
+    err.code = 'NO_GROQ_KEYS';
+    throw err;
+  }
+  let lastError = null;
+  const attempts = GROQ_API_KEYS.length;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const apiKey = GROQ_API_KEYS[groqKeyIndex];
+    groqKeyIndex = (groqKeyIndex + 1) % GROQ_API_KEYS.length;
+    try {
+      const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: GROQ_MODEL, messages, temperature: 0.7, max_tokens: 600 }),
+      });
+      if (!response.ok) {
+        const detail = await response.text();
+        console.error(`[Groq] clé #${attempt + 1}/${attempts} HTTP ${response.status}:`, detail.slice(0, 200));
+        lastError = new Error(`HTTP ${response.status}`);
+        continue;
+      }
+      const data = await response.json();
+      const replyText = data?.choices?.[0]?.message?.content || "Désolé, je n'ai pas pu générer de réponse.";
+      console.log(`[Groq] OK modèle=${GROQ_MODEL} clé #${attempt + 1}/${attempts}`);
+      return replyText.trim();
+    } catch (err) {
+      lastError = err;
+      console.error(`[Groq] clé #${attempt + 1}/${attempts}:`, err.message);
+      continue;
+    }
+  }
+  const e = new Error('ALL_GROQ_KEYS_FAILED');
+  e.code = 'ALL_GROQ_KEYS_FAILED';
+  e.cause = lastError;
+  throw e;
+}
 
 // ---------------------------------------------------------------- utilitaires
 class HttpError extends Error { constructor(status, message) { super(message); this.status = status; } }
@@ -569,7 +697,7 @@ r.post('/auth/login', authLimiter, ah(async (req, res) => {
   if (/[,()*]/.test(id)) throw bad(401, 'Identifiants incorrects');
   const rows = await q(query.or(`email.eq.${id},phone.eq.${b.identifier.trim()}`).limit(1));
   const u = rows[0];
-  if (!u || !(await bcrypt.compare(b.password, u.password_hash))) throw bad(401, 'Identifiants incorrects');
+  if (!u || !u.password_hash || !(await bcrypt.compare(b.password, u.password_hash))) throw bad(401, 'Identifiants incorrects');
   res.json(await issueSession(u));
 }));
 
@@ -585,6 +713,95 @@ r.post('/auth/logout', ah(async (req, res) => {
   if (req.body?.refresh_token) await sb.from('refresh_tokens').update({ revoked: true }).eq('token_hash', sha(req.body.refresh_token));
   res.json({ ok: true });
 }));
+
+// ── OTP SMS (comme DIFA) ───────────────────────────────────────────────────
+r.post('/auth/otp/send', authLimiter, ah(async (req, res) => {
+  const b = v(z.object({
+    phone: z.string().min(8),
+    hotel_slug: z.string().optional(),
+    purpose: z.enum(['login', 'register']).default('login'),
+  }), req.body);
+  const phone = b.phone.trim();
+  const code = generateOtpCode();
+  await storeOtp(phone, code);
+  const sent = await sendOtpSms(phone, code);
+  const payload = { ok: true, expires_in: OTP_TTL_SECONDS, sms_sent: sent };
+  if (OTP_DEBUG || !sent) payload.debug_code = code; // utile si Vonage absent / debug
+  res.json(payload);
+}));
+
+r.post('/auth/otp/verify', authLimiter, ah(async (req, res) => {
+  const b = v(z.object({
+    phone: z.string().min(8),
+    code: z.string().min(4).max(8),
+    hotel_slug: z.string().optional(),
+    name: z.string().min(2).optional(),
+  }), req.body);
+  const phone = b.phone.trim();
+  if (!(await verifyAndConsumeOtp(phone, b.code))) throw bad(401, 'Code OTP invalide ou expiré');
+  let hotelId = null;
+  if (b.hotel_slug) hotelId = (await hotelBySlug(b.hotel_slug)).id;
+  let query = sb.from('users').select('*').eq('active', true).eq('phone', phone);
+  if (hotelId) query = query.eq('hotel_id', hotelId);
+  else query = query.is('hotel_id', null);
+  let rows = await q(query.limit(1));
+  let u = rows[0];
+  if (!u) {
+    // Création compte invité à l'hôtel
+    if (!hotelId) throw bad(400, 'hôtel requis pour créer un compte');
+    u = await q(sb.from('users').insert({
+      hotel_id: hotelId, role: 'guest', name: b.name || phone, phone, phone_verified: true,
+      password_hash: await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10),
+    }).select().single());
+  } else {
+    await q(sb.from('users').update({ phone_verified: true }).eq('id', u.id));
+    u.phone_verified = true;
+  }
+  res.json(await issueSession(u));
+}));
+
+// ── Google Sign-In (id_token mobile, comme flux YAKA adapté Flutter) ───────
+r.post('/auth/google', authLimiter, ah(async (req, res) => {
+  const b = v(z.object({
+    id_token: z.string().min(20),
+    hotel_slug: z.string().optional(),
+  }), req.body);
+  const infoResp = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(b.id_token)}`);
+  if (!infoResp.ok) throw bad(401, 'Jeton Google invalide');
+  const g = await infoResp.json();
+  if (GOOGLE_CLIENT_IDS.length && !GOOGLE_CLIENT_IDS.includes(g.aud)) {
+    throw bad(401, 'Client Google non autorisé');
+  }
+  if (g.email_verified === 'false' || g.email_verified === false) throw bad(401, 'E-mail Google non vérifié');
+  const googleId = String(g.sub || '');
+  const email = String(g.email || '').toLowerCase();
+  const name = g.name || (email ? email.split('@')[0] : 'Client Google');
+  if (!googleId) throw bad(401, 'Profil Google invalide');
+
+  let hotelId = null;
+  if (b.hotel_slug) hotelId = (await hotelBySlug(b.hotel_slug)).id;
+
+  // 1) par google_id
+  let rows = await q(sb.from('users').select('*').eq('google_id', googleId).limit(1));
+  let u = rows[0];
+  // 2) par email même hôtel
+  if (!u && email) {
+    let q2 = sb.from('users').select('*').eq('email', email).eq('active', true);
+    if (hotelId) q2 = q2.eq('hotel_id', hotelId);
+    rows = await q(q2.limit(1));
+    u = rows[0];
+    if (u) await q(sb.from('users').update({ google_id: googleId }).eq('id', u.id));
+  }
+  if (!u) {
+    if (!hotelId) throw bad(400, 'Choisissez un hôtel avant de vous connecter avec Google');
+    u = await q(sb.from('users').insert({
+      hotel_id: hotelId, role: 'guest', name, email: email || null, google_id: googleId,
+      password_hash: await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10),
+    }).select().single());
+  }
+  res.json(await issueSession(u));
+}));
+
 
 r.get('/me', auth(), ah(async (req, res) => {
   const u = await q(sb.from('users').select('id,hotel_id,role,name,email,phone,nationality,preferences').eq('id', req.user.id).single());
@@ -1124,30 +1341,20 @@ r.patch('/requests/:id', auth(...FRONT), ah(async (req, res) => {
 // Chat + assistant IA
 async function assistantReply(hotel, text) {
   const info = hotel.info || {};
-  if (ANTHROPIC_API_KEY) {
-    try {
-      const resp = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: { 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-        body: JSON.stringify({
-          model: ANTHROPIC_MODEL, max_tokens: 300,
-          system: `Tu es l'assistant de l'hôtel ${hotel.name}. Réponds brièvement dans la langue du client. Infos : Wi-Fi ${hotel.wifi_password ?? 'demander à la réception'}, petit-déjeuner ${info.breakfast}, restaurant ${info.restaurant}, arrivée ${info.checkin}, départ ${info.checkout}. Tu peux recommander des lieux à visiter à proximité. Si la demande exige un humain (réclamation, paiement, problème précis), réponds exactement HANDOFF.`,
-          messages: [{ role: 'user', content: text }],
-        }),
-      });
-      if (resp.ok) {
-        const out = (await resp.json()).content?.[0]?.text?.trim();
-        return out && out !== 'HANDOFF' ? out : null;
-      }
-    } catch (e) { log('assistant error', e.message); }
-    return null;
+  if (!GROQ_API_KEYS.length) {
+    return 'Un réceptionniste vous répondra sous peu.';
   }
-  const t = text.toLowerCase();
-  if (/wi-?fi|wifi/.test(t)) return `Mot de passe Wi-Fi : ${hotel.wifi_password ?? 'demandez à la réception'}`;
-  if (/petit|breakfast/.test(t)) return `Le petit-déjeuner est servi de ${info.breakfast}.`;
-  if (/restaurant|dîner|diner|lunch|déjeuner/.test(t)) return `Le restaurant est ouvert de ${info.restaurant}.`;
-  if (/départ|check.?out/.test(t)) return `Le départ se fait avant ${info.checkout}. Vous pouvez demander un départ tardif depuis l'onglet Séjour.`;
-  return null;
+  try {
+    const system = `Tu es l'assistant de l'hôtel ${hotel.name}. Réponds brièvement dans la langue du client. Infos : Wi-Fi ${hotel.wifi_password ?? 'demander à la réception'}, petit-déjeuner ${info.breakfast ?? 'à la réception'}, restaurant ${info.restaurant ?? 'à la réception'}, arrivée ${info.checkin ?? ''}, départ ${info.checkout ?? ''}. Tu peux recommander des lieux à proximité. Si la demande exige un humain (réclamation, paiement, problème précis), réponds exactement HANDOFF.`;
+    const reply = await callGroqWithRotation([
+      { role: 'system', content: system },
+      { role: 'user', content: String(text || '').slice(0, 2000) },
+    ]);
+    return reply.includes('HANDOFF') ? null : reply;
+  } catch (e) {
+    log('assistant error', e.message);
+    return 'Un réceptionniste vous répondra sous peu.';
+  }
 }
 r.get('/chat', auth('guest'), ah(async (req, res) => {
   res.json(await q(sb.from('chat_messages').select('*').eq('guest_id', req.user.id).order('created_at').limit(200)));
@@ -1471,11 +1678,28 @@ async function startJobs() {
 }
 
 async function seedAdmin() {
+  // Identifiants 100 % pilotés par les variables d'environnement (Render).
+  // L'admin change email / mot de passe sur Render → redémarrage → compte synchronisé.
+  // Aucune valeur n'est codée en dur dans le source.
   if (!PLATFORM_ADMIN_EMAIL || !PLATFORM_ADMIN_PASSWORD) return;
-  const ex = await q(sb.from('users').select('id').is('hotel_id', null).eq('email', PLATFORM_ADMIN_EMAIL.toLowerCase()).limit(1));
-  if (ex.length) return;
-  await q(sb.from('users').insert({ hotel_id: null, role: 'admin', name: 'Administrateur', email: PLATFORM_ADMIN_EMAIL.toLowerCase(), password_hash: await bcrypt.hash(PLATFORM_ADMIN_PASSWORD, 10) }));
-  log('Administrateur plateforme créé');
+  const email = PLATFORM_ADMIN_EMAIL.toLowerCase().trim();
+  const hash = await bcrypt.hash(PLATFORM_ADMIN_PASSWORD, 10);
+  // Un seul administrateur plateforme (hotel_id null, role admin)
+  const existing = await q(sb.from('users').select('id,email').is('hotel_id', null).eq('role', 'admin').limit(1));
+  if (existing.length) {
+    await q(sb.from('users').update({ email, password_hash: hash, role: 'admin', name: 'Administrateur' }).eq('id', existing[0].id));
+    log('Administrateur plateforme synchronisé depuis les variables d\'environnement');
+    return;
+  }
+  // Si un user existe déjà avec cet email (ancien seed), on le promeut
+  const byEmail = await q(sb.from('users').select('id').is('hotel_id', null).eq('email', email).limit(1));
+  if (byEmail.length) {
+    await q(sb.from('users').update({ password_hash: hash, role: 'admin', name: 'Administrateur' }).eq('id', byEmail[0].id));
+    log('Administrateur plateforme mis à jour (email existant)');
+    return;
+  }
+  await q(sb.from('users').insert({ hotel_id: null, role: 'admin', name: 'Administrateur', email, password_hash: hash }));
+  log('Administrateur plateforme créé depuis les variables d\'environnement');
 }
 
 server.listen(PORT, async () => {
